@@ -89,19 +89,33 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
-      - name: Comment failure log on pull request
-        if: failure() && github.event_name == 'pull_request'
+      - name: Comment build result on pull request
+        if: always() && github.event_name == 'pull_request'
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
+          JOB_STATUS: ${{ job.status }}
         run: |
           set +e
           {
-            echo "**CI build failed** (run ${{ github.run_id }}). Last 150 lines of build.log:"
+            echo "**CI build: $JOB_STATUS** (run ${{ github.run_id }}, commit ${{ github.event.pull_request.head.sha }})"
             echo
+            echo "Error lines:"
             echo '```'
-            grep -v '^+ ' build.log | tail -n 150
+            grep -nE '^e: |error:|error |FAILED|What went wrong|CMake Error|undefined reference|ninja: build stopped' build.log | grep -vE '^[0-9]+:\+ ' | cut -c1-600 | head -n 100
             echo '```'
+            echo "Last 60 log lines (stack frames removed):"
+            echo '```'
+            grep -vE '^\+ |^[[:space:]]+at |^[[:space:]]+\.\.\. [0-9]+ more' build.log | cut -c1-600 | tail -n 60
+            echo '```'
+            if [ -f apk-badging.txt ]; then
+              echo "APK files:"
+              echo '```'
+              ls -la app/build/outputs/apk/*.apk 2>/dev/null
+              head -n 6 apk-badging.txt | cut -c1-400
+              grep -E 'lib/|res/mipmap|ic_launcher' apk-contents.txt | head -n 30
+              echo '```'
+            fi
           } > comment.md
           gh pr comment "$PR_NUMBER" --repo "${{ github.repository }}" --body-file comment.md

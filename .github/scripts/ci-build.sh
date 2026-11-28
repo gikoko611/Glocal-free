@@ -39,18 +39,18 @@ set -o pipefail
   "platforms;$ANDROID_PLATFORM" \
   "build-tools;$ANDROID_BUILD_TOOLS" \
   "ndk;$ANDROID_NDK_VERSION" \
-  "cmake;$ANDROID_CMAKE"
+  "cmake;$ANDROID_CMAKE" | tail -n 5
 ls "$SDK/ndk"
 ls "$SDK/cmake"
 test -d "$SDK/ndk/$ANDROID_NDK_VERSION"
 AAPT="$SDK/build-tools/$ANDROID_BUILD_TOOLS/aapt"
 test -x "$AAPT"
 
-echo "=== Gradle: unit tests ==="
-gradle --no-daemon --stacktrace --warning-mode=all :app:testDebugUnitTest
+echo "=== Gradle: Kotlin compile + unit tests ==="
+gradle --no-daemon --console=plain :app:testDebugUnitTest
 
 echo "=== Gradle: assemble debug + release (armeabi-v7a) ==="
-gradle --no-daemon --stacktrace :app:assembleDebug :app:assembleRelease
+gradle --no-daemon --console=plain :app:assembleDebug :app:assembleRelease
 
 echo "=== Rename APKs ==="
 ls -R app/build/outputs/apk
