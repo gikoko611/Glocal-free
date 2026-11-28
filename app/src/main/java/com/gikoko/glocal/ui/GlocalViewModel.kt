@@ -1,17 +1,21 @@
 package com.gikoko.glocal.ui
 
 import android.app.Application
-import android.app.ActivityManager
-import android.content.Context
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.gikoko.glocal.GlocalApplication
 import com.gikoko.glocal.core.database.ConversationEntity
+import com.gikoko.glocal.core.database.DownloadEntity
 import com.gikoko.glocal.core.database.MessageEntity
 import com.gikoko.glocal.core.database.ModelEntity
+import com.gikoko.glocal.core.download.DownloadManager
 import com.gikoko.glocal.core.engine.GenerationStats
 import com.gikoko.glocal.core.engine.NativeLlama
+import com.gikoko.glocal.core.model.Compatibility
+import com.gikoko.glocal.core.model.CompatibilityReport
+import com.gikoko.glocal.core.model.DeviceSnapshot
+import com.gikoko.glocal.core.model.Verdict
 import com.gikoko.glocal.core.storage.ModelImporter
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -20,9 +24,11 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
 import java.util.Locale
 
 data class ChatLine(val role: String, val text: String, val streaming: Boolean = false)
+
 data class UiState(
     val models: List<ModelEntity> = emptyList(),
     val selected: ModelEntity? = null,
@@ -30,39 +36,66 @@ data class UiState(
     val busy: Boolean = false,
     val loaded: Boolean = false,
     val status: String = "No model loaded",
-    val availableRamMb: Long = 0,
+    val device: DeviceSnapshot = DeviceSnapshot(0, 0, 0, false),
     val contextSize: Int = 1024,
     val threads: Int = 3,
     val temperature: Float = 0.7f,
     val maxTokens: Int = 128,
     val lastStats: GenerationStats? = null,
-    val chatTemplateFallback: Boolean = false
-)
+    val chatTemplateFallback: Boolean = false,
+    val downloads: List<DownloadEntity> = emptyList(),
+    val downloadMessage: String? = null,
+    val modelsStorageMb: Long = 0
+) {
+    val availableRamMb: Long get() = device.availableRamMb
+}
 
 class GlocalViewModel(application: Application) : AndroidViewModel(application) {
     private val dao = (application as GlocalApplication).database.dao()
     private val importer = ModelImporter(application)
     private val engine = NativeLlama()
-    private val _state = MutableStateFlow(UiState(availableRamMb = availableRam()))
+    val downloads = DownloadManager(application, dao)
+    private val _state = MutableStateFlow(UiState(device = Compatibility.snapshot(application)))
     val state: StateFlow<UiState> = _state.asStateFlow()
     private var activeConversationId: Long? = null
 
     init {
-        viewModelScope.launch { dao.models().collect { list -> _state.update { s -> s.copy(models = list, selected = s.selected ?: list.firstOrNull()) } } }
+        viewModelScope.launch {
+            dao.models().collect { list ->
+                _state.update { s -> s.copy(models = list, selected = list.firstOrNull { it.uri == s.selected?.uri } ?: list.firstOrNull(), modelsStorageMb = list.sumOf { it.sizeBytes } / 1024 / 1024) }
+            }
+        }
+        viewModelScope.launch { dao.downloads().collect { list -> _state.update { it.copy(downloads = list) } } }
     }
 
     fun select(model: ModelEntity) = _state.update { it.copy(selected = model) }
+
+    fun compatibility(model: ModelEntity): CompatibilityReport = Compatibility.analyze(model, _state.value.contextSize, _state.value.device.availableRamMb)
+
+    fun toggleFavorite(model: ModelEntity) = viewModelScope.launch { dao.toggleFavorite(model.uri) }
+
+    fun deleteModel(model: ModelEntity) = viewModelScope.launch {
+        if (_state.value.loaded && _state.value.selected?.uri == model.uri) unloadInternal()
+        withContext(Dispatchers.IO) { File(model.localPath).delete() }
+        dao.deleteModel(model.uri)
+        _state.update { it.copy(status = "Deleted ${model.displayName}", device = Compatibility.snapshot(getApplication())) }
+    }
 
     fun importModel(uri: Uri) = viewModelScope.launch {
         _state.update { it.copy(busy = true, status = "Importing GGUF…") }
         runCatching { importer.import(uri) }.onSuccess { (model, warning) ->
             dao.upsertModel(model)
-            _state.update { it.copy(selected = model, busy = false, status = warning ?: "Model imported") }
+            _state.update { it.copy(selected = model, busy = false, status = warning ?: "Imported ${model.displayName}", device = Compatibility.snapshot(getApplication())) }
         }.onFailure { error -> _state.update { it.copy(busy = false, status = error.message ?: "Import failed") } }
     }
 
-    fun loadSelected() = viewModelScope.launch {
+    fun loadSelected(force: Boolean = false) = viewModelScope.launch {
         val model = _state.value.selected ?: return@launch
+        val report = compatibility(model)
+        if (report.verdict == Verdict.RISKY && !force) {
+            _state.update { it.copy(status = "Not loaded: needs ~${report.estimatedTotalMb} MB, ${report.availableRamMb} MB free. Close apps or tap Load anyway.") }
+            return@launch
+        }
         _state.update { it.copy(busy = true, status = "Loading ${model.displayName}…") }
         runCatching {
             withContext(Dispatchers.Default) {
@@ -71,14 +104,13 @@ class GlocalViewModel(application: Application) : AndroidViewModel(application) 
             }
         }.onSuccess { hasTemplate ->
             val note = if (hasTemplate) "" else " (no chat template in GGUF, using ChatML)"
-            _state.update { it.copy(busy = false, loaded = true, chatTemplateFallback = !hasTemplate, status = "Loaded ${model.displayName}$note", availableRamMb = availableRam()) }
-        }.onFailure { e -> _state.update { it.copy(busy = false, loaded = false, status = e.message ?: "Load failed", availableRamMb = availableRam()) } }
+            _state.update { it.copy(busy = false, loaded = true, chatTemplateFallback = !hasTemplate, status = "Loaded ${model.displayName}$note", device = Compatibility.snapshot(getApplication())) }
+        }.onFailure { e -> _state.update { it.copy(busy = false, loaded = false, status = e.message ?: "Load failed", device = Compatibility.snapshot(getApplication())) } }
     }
 
     fun send(text: String) = viewModelScope.launch {
         if (text.isBlank() || !_state.value.loaded || _state.value.busy) return@launch
         val user = ChatLine("You", text.trim())
-        // Add the user turn and an empty assistant bubble that fills in as tokens stream.
         _state.update { it.copy(messages = it.messages + user + ChatLine("G LOCAL", "", streaming = true), busy = true, status = "Generating locally…") }
         val s = _state.value
         val history = s.messages.dropLast(1)
@@ -108,7 +140,7 @@ class GlocalViewModel(application: Application) : AndroidViewModel(application) 
                     busy = false,
                     lastStats = stats,
                     status = String.format(Locale.US, "%d tokens • %.1f tok/s • prompt %d ms", stats.generatedTokens, stats.tokensPerSecond, stats.promptMillis),
-                    availableRamMb = availableRam()
+                    device = Compatibility.snapshot(getApplication())
                 )
             }
             if (answer.isNotBlank()) persist(user.text, answer)
@@ -123,27 +155,44 @@ class GlocalViewModel(application: Application) : AndroidViewModel(application) 
 
     fun stop() { engine.nativeCancel(); _state.update { it.copy(status = "Stopping…") } }
 
-    // nativeUnload waits for the engine lock, which a running generation holds. Cancel first and
-    // free the model on a worker thread so the UI thread never blocks on it.
-    fun unload() = viewModelScope.launch {
+    fun unload() = viewModelScope.launch { unloadInternal() }
+
+    private suspend fun unloadInternal() {
         engine.nativeCancel()
         _state.update { it.copy(status = "Unloading…") }
         withContext(Dispatchers.Default) { engine.nativeUnload() }
-        _state.update { it.copy(loaded = false, status = "Model unloaded", availableRamMb = availableRam()) }
+        _state.update { it.copy(loaded = false, status = "Model unloaded", device = Compatibility.snapshot(getApplication())) }
     }
 
-    fun refreshRam() = _state.update { it.copy(availableRamMb = availableRam()) }
+    fun refreshDevice() = _state.update { it.copy(device = Compatibility.snapshot(getApplication())) }
+
+    // Download center
+    fun startDownload(rawUrl: String, sha256: String?) = viewModelScope.launch {
+        val url = downloads.normalizeUrl(rawUrl)
+        if (url == null) {
+            _state.update { it.copy(downloadMessage = "Enter an https:// link to a .gguf file or a Hugging Face file page") }
+            return@launch
+        }
+        downloads.enqueue(url, sha256)
+        _state.update { it.copy(downloadMessage = "Queued ${downloads.fileNameFor(url)}") }
+    }
+
+    fun resumeDownload(entry: DownloadEntity) = viewModelScope.launch {
+        downloads.enqueue(entry.url, entry.expectedSha256)
+        _state.update { it.copy(downloadMessage = "Resuming ${entry.fileName}") }
+    }
+
+    fun pauseDownload(entry: DownloadEntity) { downloads.pause(entry.id); _state.update { it.copy(downloadMessage = "Pausing ${entry.fileName}") } }
+
+    fun removeDownload(entry: DownloadEntity) = viewModelScope.launch { downloads.remove(entry); _state.update { it.copy(downloadMessage = null) } }
+
+    fun clearDownloadMessage() = _state.update { it.copy(downloadMessage = null) }
 
     private fun persist(user: String, ai: String) = viewModelScope.launch {
         val conversationId = activeConversationId ?: dao.insertConversation(ConversationEntity(title = user.take(50))).also { activeConversationId = it }
         dao.insertMessage(MessageEntity(conversationId = conversationId, role = "user", content = user))
         dao.insertMessage(MessageEntity(conversationId = conversationId, role = "assistant", content = ai))
         dao.touchConversation(conversationId)
-    }
-
-    private fun availableRam(): Long {
-        val manager = getApplication<Application>().getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
-        return ActivityManager.MemoryInfo().also(manager::getMemoryInfo).availMem / 1024 / 1024
     }
 
     private fun List<ChatLine>.replaceAt(index: Int, line: ChatLine): List<ChatLine> =
