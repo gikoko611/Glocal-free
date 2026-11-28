@@ -12,7 +12,9 @@ interface GlocalDao {
     fun conversations(): Flow<List<ConversationEntity>>
     @Insert suspend fun insertConversation(value: ConversationEntity): Long
     @Insert suspend fun insertMessage(value: MessageEntity): Long
-    @Query("SELECT * FROM messages WHERE conversationId = :id ORDER BY createdAt")
+    @Query("UPDATE conversations SET updatedAt = :updatedAt WHERE id = :id")
+    suspend fun touchConversation(id: Long, updatedAt: Long = System.currentTimeMillis())
+    @Query("SELECT * FROM messages WHERE conversationId = :id ORDER BY createdAt, id")
     fun messages(id: Long): Flow<List<MessageEntity>>
     @Query("DELETE FROM conversations WHERE id = :id") suspend fun deleteConversation(id: Long)
     @Query("DELETE FROM conversations") suspend fun clearHistory()

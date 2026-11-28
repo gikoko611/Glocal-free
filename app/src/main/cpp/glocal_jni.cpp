@@ -1,7 +1,6 @@
 #include <jni.h>
 #include <android/log.h>
 #include <atomic>
-#include <chrono>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -40,6 +39,26 @@ std::string piece(const llama_vocab * vocab, llama_token token) {
         n = llama_token_to_piece(vocab, token, buffer.data(), (int) buffer.size(), 0, true);
     }
     return n > 0 ? std::string(buffer.data(), (size_t) n) : std::string();
+}
+
+// NewStringUTF accepts JNI modified UTF-8 rather than ordinary UTF-8. Model output is
+// ordinary UTF-8, so construct a Java String through its byte[] UTF-8 constructor.
+jstring utf8_to_jstring(JNIEnv * env, const std::string & value) {
+    jbyteArray bytes = env->NewByteArray((jsize) value.size());
+    if (!bytes) return nullptr;
+    if (!value.empty()) {
+        env->SetByteArrayRegion(bytes, 0, (jsize) value.size(), reinterpret_cast<const jbyte *>(value.data()));
+    }
+    jclass string_class = env->FindClass("java/lang/String");
+    if (!string_class) { env->DeleteLocalRef(bytes); return nullptr; }
+    jmethodID constructor = env->GetMethodID(string_class, "<init>", "([BLjava/lang/String;)V");
+    if (!constructor) { env->DeleteLocalRef(string_class); env->DeleteLocalRef(bytes); return nullptr; }
+    jstring charset = env->NewStringUTF("UTF-8");
+    auto result = static_cast<jstring>(env->NewObject(string_class, constructor, bytes, charset));
+    env->DeleteLocalRef(charset);
+    env->DeleteLocalRef(string_class);
+    env->DeleteLocalRef(bytes);
+    return result;
 }
 }
 
@@ -85,6 +104,53 @@ Java_com_gikoko_glocal_core_engine_NativeLlama_nativeCancel(JNIEnv *, jobject) {
 }
 
 extern "C" JNIEXPORT jstring JNICALL
+Java_com_gikoko_glocal_core_engine_NativeLlama_nativeApplyChatTemplate(JNIEnv * env, jobject, jstring systemPrompt, jobjectArray roles, jobjectArray contents) {
+    std::lock_guard<std::mutex> guard(engine.mutex);
+    if (!engine.model) { throw_error(env, "Load a GGUF model first"); return nullptr; }
+    jsize role_count = env->GetArrayLength(roles);
+    if (role_count != env->GetArrayLength(contents)) { throw_error(env, "Invalid chat history"); return nullptr; }
+
+    const char * system_raw = env->GetStringUTFChars(systemPrompt, nullptr);
+    std::string system_text(system_raw ? system_raw : "");
+    if (system_raw) env->ReleaseStringUTFChars(systemPrompt, system_raw);
+
+    std::vector<std::string> role_values;
+    std::vector<std::string> content_values;
+    role_values.reserve((size_t) role_count + 1);
+    content_values.reserve((size_t) role_count + 1);
+    if (!system_text.empty()) {
+        role_values.emplace_back("system");
+        content_values.push_back(system_text);
+    }
+    for (jsize i = 0; i < role_count; ++i) {
+        auto role = static_cast<jstring>(env->GetObjectArrayElement(roles, i));
+        auto content = static_cast<jstring>(env->GetObjectArrayElement(contents, i));
+        const char * role_raw = env->GetStringUTFChars(role, nullptr);
+        const char * content_raw = env->GetStringUTFChars(content, nullptr);
+        role_values.emplace_back(role_raw ? role_raw : "");
+        content_values.emplace_back(content_raw ? content_raw : "");
+        if (role_raw) env->ReleaseStringUTFChars(role, role_raw);
+        if (content_raw) env->ReleaseStringUTFChars(content, content_raw);
+        env->DeleteLocalRef(role);
+        env->DeleteLocalRef(content);
+    }
+
+    std::vector<llama_chat_message> messages;
+    messages.reserve(role_values.size());
+    for (size_t i = 0; i < role_values.size(); ++i) {
+        messages.push_back({role_values[i].c_str(), content_values[i].c_str()});
+    }
+    const char * chat_template = llama_model_chat_template(engine.model, nullptr);
+    if (!chat_template) { throw_error(env, "This GGUF model does not provide a supported chat template"); return nullptr; }
+    int32_t required = llama_chat_apply_template(chat_template, messages.data(), messages.size(), true, nullptr, 0);
+    if (required < 0) { throw_error(env, "Model chat template could not be applied"); return nullptr; }
+    std::vector<char> output((size_t) required + 1, '\0');
+    int32_t written = llama_chat_apply_template(chat_template, messages.data(), messages.size(), true, output.data(), output.size());
+    if (written < 0) { throw_error(env, "Model chat template could not be applied"); return nullptr; }
+    return utf8_to_jstring(env, std::string(output.data(), (size_t) written));
+}
+
+extern "C" JNIEXPORT jstring JNICALL
 Java_com_gikoko_glocal_core_engine_NativeLlama_nativeGenerate(JNIEnv * env, jobject, jstring prompt, jint maxTokens, jfloat temperature, jint topK, jfloat topP, jfloat repeatPenalty) {
     std::lock_guard<std::mutex> guard(engine.mutex);
     if (!engine.model || !engine.ctx) { throw_error(env, "Load a GGUF model first"); return nullptr; }
@@ -99,7 +165,7 @@ Java_com_gikoko_glocal_core_engine_NativeLlama_nativeGenerate(JNIEnv * env, jobj
         throw_error(env, "Prompt tokenization failed"); return nullptr;
     }
     if ((uint32_t) count + (uint32_t) maxTokens >= llama_n_ctx(engine.ctx)) {
-        throw_error(env, "Prompt and output exceed context size"); return nullptr;
+        throw_error(env, "Conversation is too long for the configured context. Start a new chat or increase context size."); return nullptr;
     }
 
     llama_memory_clear(llama_get_memory(engine.ctx), false);
@@ -128,5 +194,5 @@ Java_com_gikoko_glocal_core_engine_NativeLlama_nativeGenerate(JNIEnv * env, jobj
         batch = llama_batch_get_one(&token, 1);
         if (llama_decode(engine.ctx, batch) != 0) break;
     }
-    return env->NewStringUTF(output.c_str());
+    return utf8_to_jstring(env, output);
 }
