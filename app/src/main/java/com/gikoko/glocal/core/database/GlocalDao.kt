@@ -26,6 +26,8 @@ interface GlocalDao {
     suspend fun modelSnapshot(): List<ModelEntity>
     @Query("UPDATE models SET favorite = NOT favorite WHERE uri = :uri")
     suspend fun toggleFavorite(uri: String)
+    @Query("DELETE FROM models WHERE uri = :uri")
+    suspend fun deleteModel(uri: String)
 
     @Insert(onConflict = OnConflictStrategy.REPLACE) suspend fun upsertDownload(value: DownloadEntity)
     @Query("SELECT * FROM downloads ORDER BY createdAt DESC")

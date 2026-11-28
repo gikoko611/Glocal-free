@@ -6,13 +6,12 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
-import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Chat
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.Settings
@@ -32,6 +31,11 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         setContent { GlocalTheme { App(viewModel) } }
     }
+
+    override fun onResume() {
+        super.onResume()
+        viewModel.refreshDevice()
+    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -40,12 +44,24 @@ private fun App(vm: GlocalViewModel) {
     val state by vm.state.collectAsStateWithLifecycle()
     var tab by remember { mutableIntStateOf(0) }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri -> uri?.let(vm::importModel) }
+    val import = { picker.launch(arrayOf("application/octet-stream", "*/*")) }
     Scaffold(
         containerColor = Ink,
-        topBar = { TopAppBar(title = { Column { Text("G LOCAL", fontWeight = FontWeight.Black, color = Neon); Text("OFFLINE AI STUDIO", style = MaterialTheme.typography.labelSmall) } }, colors = TopAppBarDefaults.topAppBarColors(containerColor = Ink)) },
+        topBar = {
+            TopAppBar(
+                title = { Column { Text("G LOCAL", fontWeight = FontWeight.Black, color = Neon); Text("OFFLINE AI STUDIO", style = MaterialTheme.typography.labelSmall) } },
+                colors = TopAppBarDefaults.topAppBarColors(containerColor = Ink)
+            )
+        },
         bottomBar = {
             NavigationBar(containerColor = Color(0xFF08100B)) {
-                listOf(Icons.Default.Home to "Home", Icons.Default.Chat to "Chat", Icons.Default.Memory to "Models", Icons.Default.Settings to "Settings").forEachIndexed { i, item ->
+                listOf(
+                    Icons.Default.Home to "Home",
+                    Icons.Default.Chat to "Chat",
+                    Icons.Default.Memory to "Models",
+                    Icons.Default.Download to "Download",
+                    Icons.Default.Settings to "Settings"
+                ).forEachIndexed { i, item ->
                     NavigationBarItem(selected = tab == i, onClick = { tab = i }, icon = { Icon(item.first, item.second) }, label = { Text(item.second) })
                 }
             }
@@ -53,9 +69,10 @@ private fun App(vm: GlocalViewModel) {
     ) { padding ->
         Box(Modifier.padding(padding).fillMaxSize()) {
             when (tab) {
-                0 -> Home(state, { picker.launch(arrayOf("application/octet-stream", "*/*")) }, { tab = 1 })
+                0 -> Home(state, import, { tab = 1 }, { tab = 3 })
                 1 -> ChatScreen(state, vm::send, vm::stop)
-                2 -> Models(state, vm::select, vm::loadSelected, vm::unload, { picker.launch(arrayOf("application/octet-stream", "*/*")) })
+                2 -> ModelsScreen(state, vm, import, { tab = 3 })
+                3 -> DownloadCenterScreen(state, vm)
                 else -> SettingsScreen(state)
             }
         }
@@ -63,25 +80,30 @@ private fun App(vm: GlocalViewModel) {
 }
 
 @Composable
-private fun GlowCard(content: @Composable ColumnScope.() -> Unit) = Card(colors = CardDefaults.cardColors(containerColor = Panel), border = BorderStroke(1.dp, Neon.copy(alpha = .45f)), modifier = Modifier.fillMaxWidth()) { Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp), content = content) }
-
-@Composable
-private fun Home(s: UiState, import: () -> Unit, chat: () -> Unit) = LazyColumn(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+private fun Home(s: UiState, import: () -> Unit, chat: () -> Unit, downloads: () -> Unit) = LazyColumn(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
     item { Text("YOUR AI. YOUR DEVICE. YOUR PRIVACY.", color = Neon, fontWeight = FontWeight.Bold) }
-    item { GlowCard { Text("DEVICE STATUS", color = Neon); Text("Available RAM: ${s.availableRamMb} MB"); Text("Installed models: ${s.models.size}"); Text(s.status) } }
-    item { GlowCard { Text("QUICK ACTIONS", color = Neon); Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) { Button(onClick = import) { Text("Import GGUF") }; OutlinedButton(onClick = chat) { Text("Open Chat") } } } }
-    item { Text("Recommended for Redmi 9A: 0.5B–1B Q4 GGUF, ECO mode, 1024 context.", color = Color.LightGray) }
-}
-
-@Composable
-private fun Models(s: UiState, select: (com.gikoko.glocal.core.database.ModelEntity) -> Unit, load: () -> Unit, unload: () -> Unit, import: () -> Unit) = LazyColumn(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-    item { Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) { Button(onClick = import, enabled = !s.busy) { Text("Import GGUF") }; if (s.loaded) OutlinedButton(onClick = unload) { Text("Unload") } } }
-    item { Text(s.status, color = Neon) }
-    items(s.models) { model ->
-        Card(onClick = { select(model) }, colors = CardDefaults.cardColors(containerColor = if (s.selected?.uri == model.uri) Color(0xFF173221) else Panel), border = BorderStroke(1.dp, Neon.copy(alpha = .4f))) {
-            Column(Modifier.padding(14.dp)) { Text(model.displayName, fontWeight = FontWeight.Bold); Text("${model.sizeBytes / 1024 / 1024} MB • Local GGUF"); if (s.selected?.uri == model.uri) Button(onClick = load, enabled = !s.busy && !s.loaded) { Text("Load model") } }
+    item {
+        NeonPanel {
+            Text("DEVICE STATUS", color = Neon)
+            Text("RAM free: ${s.device.availableRamMb} MB of ${s.device.totalRamMb} MB" + if (s.device.lowMemory) " (low memory)" else "")
+            Text("Storage free: ${s.device.freeStorageMb} MB")
+            Text("Installed models: ${s.models.size} (${s.modelsStorageMb} MB)")
+            Text("Model: " + (if (s.loaded) s.selected?.displayName ?: "loaded" else "none loaded"))
+            s.lastStats?.let { Text(String.format(java.util.Locale.US, "Last speed: %.1f tok/s", it.tokensPerSecond)) }
+            Text(s.status, color = Color.LightGray)
         }
     }
+    item {
+        NeonPanel {
+            Text("QUICK ACTIONS", color = Neon)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(onClick = import) { Text("Import GGUF") }
+                OutlinedButton(onClick = downloads) { Text("Download") }
+                OutlinedButton(onClick = chat) { Text("Chat") }
+            }
+        }
+    }
+    item { Text("Recommended for Redmi 9A: 0.5B–1B Q4 GGUF, 1024 context, 3 threads.", color = Color.LightGray) }
 }
 
 @Composable
@@ -102,7 +124,7 @@ private fun ChatScreen(s: UiState, send: (String) -> Unit, stop: () -> Unit) {
 
 @Composable
 private fun SettingsScreen(s: UiState) = Column(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-    GlowCard { Text("BALANCED MODE", color = Neon); Text("Context: ${s.contextSize} tokens"); Text("CPU threads: ${s.threads}"); Text("Maximum output: ${s.maxTokens} tokens"); Text("Temperature: ${s.temperature}") }
-    GlowCard { Text("PRIVACY", color = Neon); Text("Inference, chats, and models stay on this device. Internet is used only when you explicitly download something.") }
+    NeonPanel { Text("BALANCED MODE", color = Neon); Text("Context: ${s.contextSize} tokens"); Text("CPU threads: ${s.threads}"); Text("Maximum output: ${s.maxTokens} tokens"); Text("Temperature: ${s.temperature}") }
+    NeonPanel { Text("PRIVACY", color = Neon); Text("Inference, chats, and models stay on this device. Internet is used only when you start a download yourself.") }
     Text("G LOCAL • Powered by G.I KO KO", color = Color.Gray)
 }
