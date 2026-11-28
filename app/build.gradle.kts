@@ -14,8 +14,8 @@ android {
         applicationId = "com.gikoko.glocal"
         minSdk = 29
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0-alpha"
+        versionCode = 2
+        versionName = "0.2.0-alpha"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables.useSupportLibrary = true
         ndk { abiFilters += "armeabi-v7a" }
@@ -51,8 +51,6 @@ android {
             versionNameSuffix = "-debug"
         }
         release {
-            // Keep release unminified until an on-device inference smoke test confirms
-            // that shrinking does not strip native entry points or runtime classes.
             isMinifyEnabled = false
             isShrinkResources = false
         }
@@ -96,6 +94,7 @@ dependencies {
     implementation("androidx.room:room-runtime:2.6.1")
     implementation("androidx.room:room-ktx:2.6.1")
     ksp("androidx.room:room-compiler:2.6.1")
+    implementation("androidx.work:work-runtime-ktx:2.10.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     testImplementation("junit:junit:4.13.2")
 }
