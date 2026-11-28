@@ -1,6 +1,7 @@
 #include <jni.h>
 #include <android/log.h>
 #include <atomic>
+#include <chrono>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -41,6 +42,24 @@ std::string piece(const llama_vocab * vocab, llama_token token) {
     return n > 0 ? std::string(buffer.data(), (size_t) n) : std::string();
 }
 
+// Length of the longest prefix that does not end in the middle of a multi-byte UTF-8
+// sequence. Tokens for Myanmar text often split a character across two tokens, so
+// only complete characters are handed to Kotlin and the rest waits for the next token.
+size_t utf8_complete_prefix(const std::string & s) {
+    size_t n = s.size();
+    size_t i = n;
+    size_t back = 0;
+    while (i > 0 && back < 4) {
+        --i; ++back;
+        unsigned char c = (unsigned char) s[i];
+        if ((c & 0xC0) != 0x80) {
+            size_t need = (c & 0x80) == 0 ? 1 : (c & 0xE0) == 0xC0 ? 2 : (c & 0xF0) == 0xE0 ? 3 : (c & 0xF8) == 0xF0 ? 4 : 1;
+            return (n - i >= need) ? n : i;
+        }
+    }
+    return n;
+}
+
 // NewStringUTF accepts JNI modified UTF-8 rather than ordinary UTF-8. Model output is
 // ordinary UTF-8, so construct a Java String through its byte[] UTF-8 constructor.
 jstring utf8_to_jstring(JNIEnv * env, const std::string & value) {
@@ -59,6 +78,28 @@ jstring utf8_to_jstring(JNIEnv * env, const std::string & value) {
     env->DeleteLocalRef(string_class);
     env->DeleteLocalRef(bytes);
     return result;
+}
+
+// Delivers UTF-8 byte chunks to the Kotlin TokenSink. Returns false when Kotlin asks to stop.
+struct TokenSink {
+    JNIEnv * env;
+    jobject callback;
+    jmethodID method;
+
+    bool emit(const std::string & bytes) {
+        if (bytes.empty()) return true;
+        jbyteArray arr = env->NewByteArray((jsize) bytes.size());
+        if (!arr) return false;
+        env->SetByteArrayRegion(arr, 0, (jsize) bytes.size(), reinterpret_cast<const jbyte *>(bytes.data()));
+        jboolean keep = env->CallBooleanMethod(callback, method, arr);
+        env->DeleteLocalRef(arr);
+        if (env->ExceptionCheck()) { env->ExceptionClear(); return false; }
+        return keep == JNI_TRUE;
+    }
+};
+
+long long now_ms() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 }
 
@@ -103,6 +144,13 @@ Java_com_gikoko_glocal_core_engine_NativeLlama_nativeCancel(JNIEnv *, jobject) {
     engine.cancelled = true;
 }
 
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_gikoko_glocal_core_engine_NativeLlama_nativeHasChatTemplate(JNIEnv *, jobject) {
+    std::lock_guard<std::mutex> guard(engine.mutex);
+    if (!engine.model) return JNI_FALSE;
+    return llama_model_chat_template(engine.model, nullptr) != nullptr ? JNI_TRUE : JNI_FALSE;
+}
+
 extern "C" JNIEXPORT jstring JNICALL
 Java_com_gikoko_glocal_core_engine_NativeLlama_nativeApplyChatTemplate(JNIEnv * env, jobject, jstring systemPrompt, jobjectArray roles, jobjectArray contents) {
     std::lock_guard<std::mutex> guard(engine.mutex);
@@ -140,9 +188,15 @@ Java_com_gikoko_glocal_core_engine_NativeLlama_nativeApplyChatTemplate(JNIEnv * 
     for (size_t i = 0; i < role_values.size(); ++i) {
         messages.push_back({role_values[i].c_str(), content_values[i].c_str()});
     }
+    // Use the template embedded in the GGUF. Models without one (some base/legacy conversions)
+    // fall back to ChatML, which llama.cpp supports by name.
     const char * chat_template = llama_model_chat_template(engine.model, nullptr);
-    if (!chat_template) { throw_error(env, "This GGUF model does not provide a supported chat template"); return nullptr; }
+    if (!chat_template) chat_template = "chatml";
     int32_t required = llama_chat_apply_template(chat_template, messages.data(), messages.size(), true, nullptr, 0);
+    if (required < 0 && std::string(chat_template) != "chatml") {
+        chat_template = "chatml";
+        required = llama_chat_apply_template(chat_template, messages.data(), messages.size(), true, nullptr, 0);
+    }
     if (required < 0) { throw_error(env, "Model chat template could not be applied"); return nullptr; }
     std::vector<char> output((size_t) required + 1, '\0');
     int32_t written = llama_chat_apply_template(chat_template, messages.data(), messages.size(), true, output.data(), output.size());
@@ -150,13 +204,22 @@ Java_com_gikoko_glocal_core_engine_NativeLlama_nativeApplyChatTemplate(JNIEnv * 
     return utf8_to_jstring(env, std::string(output.data(), (size_t) written));
 }
 
-extern "C" JNIEXPORT jstring JNICALL
-Java_com_gikoko_glocal_core_engine_NativeLlama_nativeGenerate(JNIEnv * env, jobject, jstring prompt, jint maxTokens, jfloat temperature, jint topK, jfloat topP, jfloat repeatPenalty) {
+// Streams generated text to `sink` (Kotlin TokenSink.onToken(ByteArray): Boolean).
+// Returns long[4]: {prompt tokens, generated tokens, prompt eval ms, generation ms}.
+extern "C" JNIEXPORT jlongArray JNICALL
+Java_com_gikoko_glocal_core_engine_NativeLlama_nativeGenerate(JNIEnv * env, jobject, jstring prompt, jint maxTokens, jfloat temperature, jint topK, jfloat topP, jfloat repeatPenalty, jobject sink) {
     std::lock_guard<std::mutex> guard(engine.mutex);
     if (!engine.model || !engine.ctx) { throw_error(env, "Load a GGUF model first"); return nullptr; }
+    if (!sink) { throw_error(env, "Missing token sink"); return nullptr; }
+    jclass sink_class = env->GetObjectClass(sink);
+    jmethodID on_token = env->GetMethodID(sink_class, "onToken", "([B)Z");
+    env->DeleteLocalRef(sink_class);
+    if (!on_token) { throw_error(env, "TokenSink.onToken not found"); return nullptr; }
+    TokenSink out{env, sink, on_token};
+
     const char * raw = env->GetStringUTFChars(prompt, nullptr);
-    std::string text(raw);
-    env->ReleaseStringUTFChars(prompt, raw);
+    std::string text(raw ? raw : "");
+    if (raw) env->ReleaseStringUTFChars(prompt, raw);
     const llama_vocab * vocab = llama_model_get_vocab(engine.model);
     int count = -llama_tokenize(vocab, text.c_str(), (int) text.size(), nullptr, 0, true, true);
     if (count <= 0) { throw_error(env, "Prompt tokenization failed"); return nullptr; }
@@ -182,17 +245,41 @@ Java_com_gikoko_glocal_core_engine_NativeLlama_nativeGenerate(JNIEnv * env, jobj
         llama_sampler_chain_add(engine.sampler, llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
     }
 
-    llama_batch batch = llama_batch_get_one(tokens.data(), count);
-    if (llama_decode(engine.ctx, batch) != 0) { throw_error(env, "Prompt evaluation failed"); return nullptr; }
-    std::string output;
     engine.cancelled = false;
+    const long long t0 = now_ms();
+    // Prompt evaluation in n_batch sized chunks so long histories do not exceed the batch limit.
+    const int n_batch = (int) llama_n_batch(engine.ctx);
+    for (int start = 0; start < count; start += n_batch) {
+        if (engine.cancelled) break;
+        int len = std::min(n_batch, count - start);
+        llama_batch batch = llama_batch_get_one(tokens.data() + start, len);
+        if (llama_decode(engine.ctx, batch) != 0) { throw_error(env, "Prompt evaluation failed"); return nullptr; }
+    }
+    const long long t1 = now_ms();
+
+    std::string pending;
+    int generated = 0;
     for (int i = 0; i < maxTokens && !engine.cancelled; ++i) {
         llama_token token = llama_sampler_sample(engine.sampler, engine.ctx, -1);
         if (llama_vocab_is_eog(vocab, token)) break;
-        output += piece(vocab, token);
+        ++generated;
+        pending += piece(vocab, token);
+        size_t ready = utf8_complete_prefix(pending);
+        if (ready > 0) {
+            if (!out.emit(pending.substr(0, ready))) { engine.cancelled = true; break; }
+            pending.erase(0, ready);
+        }
         llama_sampler_accept(engine.sampler, token);
-        batch = llama_batch_get_one(&token, 1);
+        llama_batch batch = llama_batch_get_one(&token, 1);
         if (llama_decode(engine.ctx, batch) != 0) break;
     }
-    return utf8_to_jstring(env, output);
+    // Flush whatever remains, even if it is an incomplete character; Kotlin decodes leniently.
+    if (!pending.empty()) out.emit(pending);
+    const long long t2 = now_ms();
+
+    jlongArray stats = env->NewLongArray(4);
+    if (!stats) return nullptr;
+    jlong values[4] = { (jlong) count, (jlong) generated, (jlong) (t1 - t0), (jlong) (t2 - t1) };
+    env->SetLongArrayRegion(stats, 0, 4, values);
+    return stats;
 }
