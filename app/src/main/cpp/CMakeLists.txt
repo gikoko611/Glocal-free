@@ -12,10 +12,17 @@ if(ANDROID_ABI STREQUAL "armeabi-v7a")
     add_compile_options(-mfpu=neon-vfpv4 -mfloat-abi=softfp -marm)
 endif()
 
-set(LLAMA_ROOT ${CMAKE_CURRENT_LIST_DIR}/../../../../../llama.cpp)
+# This file lives in <repo>/app/src/main/cpp, so the repository root is four
+# levels up. CI clones the pinned llama.cpp commit into <repo>/llama.cpp.
+# Override with -DGLOCAL_LLAMA_ROOT=/abs/path if the sources live elsewhere.
+if(NOT GLOCAL_LLAMA_ROOT)
+    get_filename_component(GLOCAL_LLAMA_ROOT "${CMAKE_CURRENT_LIST_DIR}/../../../../llama.cpp" ABSOLUTE)
+endif()
+set(LLAMA_ROOT ${GLOCAL_LLAMA_ROOT})
 if(NOT EXISTS ${LLAMA_ROOT}/CMakeLists.txt)
     message(FATAL_ERROR "llama.cpp sources missing at ${LLAMA_ROOT}. Clone ggml-org/llama.cpp at the pinned commit in docs/BUILD.md.")
 endif()
+message(STATUS "G LOCAL: using llama.cpp at ${LLAMA_ROOT}")
 
 set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
 set(LLAMA_BUILD_TESTS OFF CACHE BOOL "" FORCE)
