@@ -6,9 +6,14 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
+# ARMv7-A with NEON (VFPv4) so ggml's NEON kernels are compiled for the Helio G25.
+if(ANDROID_ABI STREQUAL "armeabi-v7a")
+    add_compile_options(-mfpu=neon-vfpv4 -mfloat-abi=softfp -marm)
+endif()
+
 set(LLAMA_ROOT ${CMAKE_CURRENT_LIST_DIR}/../../../../../llama.cpp)
 if(NOT EXISTS ${LLAMA_ROOT}/CMakeLists.txt)
-    message(FATAL_ERROR "llama.cpp submodule is missing. Run git submodule update --init --recursive")
+    message(FATAL_ERROR "llama.cpp sources missing at ${LLAMA_ROOT}. Clone ggml-org/llama.cpp at the pinned commit (see docs/BUILD.md).")
 endif()
 
 set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
@@ -31,5 +36,4 @@ add_subdirectory(${LLAMA_ROOT} ${CMAKE_BINARY_DIR}/llama)
 
 add_library(glocal_native SHARED glocal_jni.cpp)
 target_include_directories(glocal_native PRIVATE ${LLAMA_ROOT}/include ${LLAMA_ROOT}/ggml/include)
-target_compile_options(glocal_native PRIVATE -mfpu=neon -mfloat-abi=softfp)
-target_link_libraries(glocal_native PRIVATE llama android log)
+target_link_libraries(glocal_native PRIVATE llama ggml android log)
