@@ -41,6 +41,7 @@ class GlocalViewModel(application: Application) : AndroidViewModel(application) 
     private val engine = NativeLlama()
     private val _state = MutableStateFlow(UiState(availableRamMb = availableRam()))
     val state: StateFlow<UiState> = _state.asStateFlow()
+    private var activeConversationId: Long? = null
 
     init {
         viewModelScope.launch { dao.models().collect { list -> _state.update { s -> s.copy(models = list, selected = s.selected ?: list.firstOrNull()) } } }
@@ -69,21 +70,32 @@ class GlocalViewModel(application: Application) : AndroidViewModel(application) 
         val user = ChatLine("You", text.trim())
         _state.update { it.copy(messages = it.messages + user, busy = true, status = "Generating locally…") }
         val s = _state.value
-        val prompt = "User: ${text.trim()}\nAssistant:"
-        runCatching { withContext(Dispatchers.Default) { engine.nativeGenerate(prompt, s.maxTokens, s.temperature, 40, 0.95f, 1.1f) } }
-            .onSuccess { answer ->
-                _state.update { it.copy(messages = it.messages + ChatLine("G LOCAL", answer), busy = false, status = "Offline • private") }
-                persist(user.text, answer)
-            }.onFailure { e -> _state.update { it.copy(busy = false, status = e.message ?: "Generation failed") } }
+        val history = s.messages
+        val roles = history.map { if (it.role == "You") "user" else "assistant" }.toTypedArray()
+        val contents = history.map(ChatLine::text).toTypedArray()
+        runCatching {
+            withContext(Dispatchers.Default) {
+                val prompt = engine.nativeApplyChatTemplate(
+                    "You are G LOCAL, a helpful private AI assistant running entirely on the user's device.",
+                    roles,
+                    contents
+                )
+                engine.nativeGenerate(prompt, s.maxTokens, s.temperature, 40, 0.95f, 1.1f)
+            }
+        }.onSuccess { answer ->
+            _state.update { it.copy(messages = it.messages + ChatLine("G LOCAL", answer), busy = false, status = "Offline • private") }
+            persist(user.text, answer)
+        }.onFailure { e -> _state.update { it.copy(busy = false, status = e.message ?: "Generation failed") } }
     }
 
     fun stop() { engine.nativeCancel(); _state.update { it.copy(status = "Stopping…") } }
     fun unload() { engine.nativeUnload(); _state.update { it.copy(loaded = false, status = "Model unloaded") } }
 
     private fun persist(user: String, ai: String) = viewModelScope.launch {
-        val conversation = dao.insertConversation(ConversationEntity(title = user.take(50)))
-        dao.insertMessage(MessageEntity(conversationId = conversation, role = "user", content = user))
-        dao.insertMessage(MessageEntity(conversationId = conversation, role = "assistant", content = ai))
+        val conversationId = activeConversationId ?: dao.insertConversation(ConversationEntity(title = user.take(50))).also { activeConversationId = it }
+        dao.insertMessage(MessageEntity(conversationId = conversationId, role = "user", content = user))
+        dao.insertMessage(MessageEntity(conversationId = conversationId, role = "assistant", content = ai))
+        dao.touchConversation(conversationId)
     }
 
     private fun availableRam(): Long {

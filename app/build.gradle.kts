@@ -51,9 +51,10 @@ android {
             versionNameSuffix = "-debug"
         }
         release {
-            isMinifyEnabled = true
-            isShrinkResources = true
-            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+            // Keep release unminified until an on-device inference smoke test confirms
+            // that shrinking does not strip native entry points or runtime classes.
+            isMinifyEnabled = false
+            isShrinkResources = false
         }
     }
 
