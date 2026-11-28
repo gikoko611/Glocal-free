@@ -37,9 +37,10 @@ android {
                     "-DGGML_NATIVE=OFF",
                     "-DGGML_CPU_KLEIDIAI=OFF",
                     "-DGGML_CPU_REPACK=OFF",
+                    "-DGGML_BACKEND_DL=OFF",
                     "-DGGML_CPU_ARM_ARCH=armv7-a"
                 )
-                cppFlags += listOf("-std=c++17", "-fexceptions", "-frtti", "-mfpu=neon", "-mfloat-abi=softfp")
+                cppFlags += listOf("-std=c++17", "-fexceptions", "-frtti")
             }
         }
     }

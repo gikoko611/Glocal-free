@@ -9,6 +9,8 @@ on:
 
 permissions:
   contents: read
+  pull-requests: write
+  issues: write
 
 env:
   LLAMA_CPP_COMMIT: 4762ad7316dcdec20016ab5985fb46a27902204d
@@ -25,18 +27,6 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v5
 
-      - name: Fetch pinned llama.cpp (b6000)
-        shell: bash
-        run: |
-          set -euo pipefail
-          rm -rf llama.cpp
-          git init -q llama.cpp
-          cd llama.cpp
-          git remote add origin https://github.com/ggml-org/llama.cpp.git
-          git fetch --depth=1 origin "$LLAMA_CPP_COMMIT"
-          git checkout -q FETCH_HEAD
-          echo "llama.cpp at $(git rev-parse HEAD)"
-
       - name: Set up JDK 17
         uses: actions/setup-java@v5
         with:
@@ -48,94 +38,84 @@ jobs:
         with:
           gradle-version: '8.9'
 
-      - name: Locate preinstalled Android SDK
+      - name: Build (full log captured to build.log)
+        id: build
         shell: bash
         run: |
-          set -euo pipefail
-          SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
-          echo "Android SDK root: $SDK"
-          ls "$SDK"
-          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
-          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
-          echo "SDKMANAGER=$SDK/cmdline-tools/latest/bin/sdkmanager" >> "$GITHUB_ENV"
-
-      - name: Install SDK platform, build-tools, NDK and CMake
-        shell: bash
-        run: |
-          set -euo pipefail
-          set +o pipefail
-          (yes || true) | "$SDKMANAGER" --licenses > /dev/null
           set -o pipefail
-          "$SDKMANAGER" --install \
-            "platforms;$ANDROID_PLATFORM" \
-            "build-tools;$ANDROID_BUILD_TOOLS" \
-            "ndk;$ANDROID_NDK_VERSION" \
-            "cmake;$ANDROID_CMAKE" > /dev/null
-          echo "Installed NDKs:"; ls "$ANDROID_HOME/ndk"
-          echo "Installed CMake:"; ls "$ANDROID_HOME/cmake"
-
-      - name: Unit tests
-        shell: bash
-        run: gradle --no-daemon --stacktrace :app:testDebugUnitTest
-
-      - name: Build debug APK (armeabi-v7a)
-        shell: bash
-        run: gradle --no-daemon --stacktrace :app:assembleDebug
-
-      - name: Build release APK (armeabi-v7a, unsigned unless keystore secrets exist)
-        shell: bash
-        run: gradle --no-daemon --stacktrace :app:assembleRelease
-
-      - name: Rename APKs
-        shell: bash
-        run: |
-          set -euo pipefail
-          ls -R app/build/outputs/apk
-          cp app/build/outputs/apk/debug/app-debug.apk app/build/outputs/apk/G-LOCAL-DEBUG.apk
-          REL=$(ls app/build/outputs/apk/release/*.apk | head -n 1)
-          cp "$REL" app/build/outputs/apk/G-LOCAL-ARMV7.apk
-          ls -la app/build/outputs/apk/*.apk
-
-      - name: Validate APK
-        shell: bash
-        run: |
-          set -euo pipefail
-          AAPT="$ANDROID_HOME/build-tools/$ANDROID_BUILD_TOOLS/aapt"
-          APK=app/build/outputs/apk/G-LOCAL-DEBUG.apk
-          "$AAPT" dump badging "$APK" | tee apk-badging.txt
-          grep -q "package: name='com.gikoko.glocal.debug'" apk-badging.txt
-          grep -q "sdkVersion:'29'" apk-badging.txt
-          grep -q "application-icon" apk-badging.txt
-          unzip -l "$APK" | tee apk-contents.txt
-          grep -q "lib/armeabi-v7a/libglocal_native.so" apk-contents.txt
-          grep -q "lib/armeabi-v7a/libc++_shared.so" apk-contents.txt
-          if grep -q "lib/arm64-v8a/" apk-contents.txt; then echo "unexpected arm64 lib"; exit 1; fi
-          echo "Release APK badging:"
-          "$AAPT" dump badging app/build/outputs/apk/G-LOCAL-ARMV7.apk | head -n 5
+          bash .github/scripts/ci-build.sh 2>&1 | tee build.log
 
       - name: Upload debug APK
+        if: success()
         uses: actions/upload-artifact@v4
         with:
           name: G-LOCAL-DEBUG
           path: app/build/outputs/apk/G-LOCAL-DEBUG.apk
           if-no-files-found: error
+          retention-days: 30
 
-      - name: Upload ARMv7 release APK
+      - name: Upload unsigned ARMv7 release APK
+        if: success()
         uses: actions/upload-artifact@v4
         with:
-          name: G-LOCAL-ARMV7
+          name: G-LOCAL-ARMV7-UNSIGNED
           path: app/build/outputs/apk/G-LOCAL-ARMV7.apk
           if-no-files-found: error
+          retention-days: 30
 
-      - name: Upload diagnostics on failure
-        if: failure()
+      - name: Publish build log to job summary
+        if: always()
+        shell: bash
+        run: |
+          set +e
+          {
+            echo "## G LOCAL build log (last 300 lines)"
+            echo
+            echo '```'
+            tail -n 300 build.log 2>/dev/null || echo "build.log missing"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload full build log
+        if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: build-diagnostics
+          name: build-log
           path: |
+            build.log
             app/build/reports/**
             app/.cxx/**/*.log
             app/.cxx/**/*.txt
-            apk-badging.txt
-            apk-contents.txt
           if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Comment build result on pull request
+        if: always() && github.event_name == 'pull_request'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          set +e
+          {
+            echo "**CI build: $JOB_STATUS** (run ${{ github.run_id }}, commit ${{ github.event.pull_request.head.sha }})"
+            echo
+            echo "Error lines:"
+            echo '```'
+            grep -nE '^e: |error:|error |FAILED|What went wrong|CMake Error|undefined reference|ninja: build stopped' build.log | grep -vE '^[0-9]+:\+ ' | cut -c1-600 | head -n 100
+            echo '```'
+            echo "Last 60 log lines (stack frames removed):"
+            echo '```'
+            grep -vE '^\+ |^[[:space:]]+at |^[[:space:]]+\.\.\. [0-9]+ more' build.log | cut -c1-600 | tail -n 60
+            echo '```'
+            if [ -f apk-badging.txt ]; then
+              echo "APK files:"
+              echo '```'
+              ls -la app/build/outputs/apk/*.apk 2>/dev/null
+              head -n 6 apk-badging.txt | cut -c1-400
+              grep -E 'lib/|res/mipmap|ic_launcher' apk-contents.txt | head -n 30
+              echo '```'
+            fi
+          } > comment.md
+          gh pr comment "$PR_NUMBER" --repo "${{ github.repository }}" --body-file comment.md

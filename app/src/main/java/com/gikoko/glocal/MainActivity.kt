@@ -34,6 +34,7 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun App(vm: GlocalViewModel) {
     val state by vm.state.collectAsStateWithLifecycle()
