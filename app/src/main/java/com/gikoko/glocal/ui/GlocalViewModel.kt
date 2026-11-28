@@ -122,7 +122,16 @@ class GlocalViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun stop() { engine.nativeCancel(); _state.update { it.copy(status = "Stopping…") } }
-    fun unload() { engine.nativeUnload(); _state.update { it.copy(loaded = false, status = "Model unloaded", availableRamMb = availableRam()) } }
+
+    // nativeUnload waits for the engine lock, which a running generation holds. Cancel first and
+    // free the model on a worker thread so the UI thread never blocks on it.
+    fun unload() = viewModelScope.launch {
+        engine.nativeCancel()
+        _state.update { it.copy(status = "Unloading…") }
+        withContext(Dispatchers.Default) { engine.nativeUnload() }
+        _state.update { it.copy(loaded = false, status = "Model unloaded", availableRamMb = availableRam()) }
+    }
+
     fun refreshRam() = _state.update { it.copy(availableRamMb = availableRam()) }
 
     private fun persist(user: String, ai: String) = viewModelScope.launch {
