@@ -13,7 +13,8 @@ class ModelImporter(private val context: Context) {
         val name = queryName(uri).ifBlank { "model.gguf" }
         require(name.lowercase().endsWith(".gguf")) { "Select a .gguf model" }
         val directory = File(context.filesDir, "models").apply { mkdirs() }
-        val target = File(directory, name.replace(Regex("[^A-Za-z0-9._-]"), "_"))
+        val cleanName = name.replace(Regex("[^A-Za-z0-9._-]"), "_")
+        val target = uniqueFile(directory, cleanName)
         context.contentResolver.openInputStream(uri).use { input ->
             requireNotNull(input) { "Cannot open selected model" }
             target.outputStream().use { output -> input.copyTo(output, 1024 * 1024) }
@@ -25,7 +26,27 @@ class ModelImporter(private val context: Context) {
             target.length() > 1_200_000_000L -> "Use ECO mode and 1024-token context"
             else -> info.warning
         }
-        ModelEntity(uri.toString(), name, target.absolutePath, target.length()) to warning
+        ModelEntity(
+            uri = uri.toString(),
+            displayName = info.modelName ?: name,
+            localPath = target.absolutePath,
+            sizeBytes = target.length(),
+            architecture = info.architecture,
+            quantization = info.quantization,
+            contextLength = info.contextLength,
+            ggufVersion = info.version,
+            tensorCount = info.tensorCount,
+            metadataCount = info.metadataCount
+        ) to warning
+    }
+
+    private fun uniqueFile(directory: File, name: String): File {
+        val direct = File(directory, name)
+        if (!direct.exists()) return direct
+        val stem = name.removeSuffix(".gguf")
+        var index = 2
+        while (File(directory, "$stem-$index.gguf").exists()) index++
+        return File(directory, "$stem-$index.gguf")
     }
 
     private fun queryName(uri: Uri): String {
