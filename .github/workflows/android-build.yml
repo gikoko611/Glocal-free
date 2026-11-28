@@ -7,10 +7,11 @@ on:
     branches: [main]
   workflow_dispatch:
 
+# pull-requests: write is only used by the last step, which posts the build log excerpt
+# as a PR comment. Remove it together with that step if the comments are not wanted.
 permissions:
   contents: read
   pull-requests: write
-  issues: write
 
 env:
   LLAMA_CPP_COMMIT: 4762ad7316dcdec20016ab5985fb46a27902204d
