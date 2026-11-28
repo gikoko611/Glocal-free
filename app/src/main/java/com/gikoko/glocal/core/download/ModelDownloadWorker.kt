@@ -21,6 +21,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
@@ -88,7 +89,7 @@ class ModelDownloadWorker(appContext: Context, params: WorkerParameters) : Corou
 
             var lastUpdate = 0L
             connection.inputStream.use { input ->
-                part.outputStream(append = append).buffered(1024 * 1024).use { output ->
+                FileOutputStream(part, append).buffered(1024 * 1024).use { output ->
                     val buffer = ByteArray(256 * 1024)
                     while (true) {
                         if (isStopped) throw CancellationException("Download cancelled")
