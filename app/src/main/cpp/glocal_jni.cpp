@@ -1,0 +1,132 @@
+#include <jni.h>
+#include <android/log.h>
+#include <atomic>
+#include <chrono>
+#include <mutex>
+#include <string>
+#include <vector>
+#include <algorithm>
+#include "llama.h"
+
+#define TAG "GLOCAL-NATIVE"
+#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, TAG, __VA_ARGS__)
+
+namespace {
+struct Engine {
+    llama_model * model = nullptr;
+    llama_context * ctx = nullptr;
+    llama_sampler * sampler = nullptr;
+    std::atomic<bool> cancelled{false};
+    std::mutex mutex;
+};
+Engine engine;
+
+void clear_locked() {
+    if (engine.sampler) { llama_sampler_free(engine.sampler); engine.sampler = nullptr; }
+    if (engine.ctx) { llama_free(engine.ctx); engine.ctx = nullptr; }
+    if (engine.model) { llama_model_free(engine.model); engine.model = nullptr; }
+}
+
+void throw_error(JNIEnv * env, const char * message) {
+    jclass cls = env->FindClass("java/lang/IllegalStateException");
+    if (cls) env->ThrowNew(cls, message);
+}
+
+std::string piece(const llama_vocab * vocab, llama_token token) {
+    std::vector<char> buffer(256);
+    int n = llama_token_to_piece(vocab, token, buffer.data(), (int) buffer.size(), 0, true);
+    if (n < 0) {
+        buffer.resize((size_t) -n);
+        n = llama_token_to_piece(vocab, token, buffer.data(), (int) buffer.size(), 0, true);
+    }
+    return n > 0 ? std::string(buffer.data(), (size_t) n) : std::string();
+}
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_gikoko_glocal_core_engine_NativeLlama_nativeSystemInfo(JNIEnv * env, jobject) {
+    return env->NewStringUTF(llama_print_system_info());
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_gikoko_glocal_core_engine_NativeLlama_nativeLoadModel(JNIEnv * env, jobject, jstring path, jint contextSize, jint threads) {
+    std::lock_guard<std::mutex> guard(engine.mutex);
+    clear_locked();
+    const char * raw = env->GetStringUTFChars(path, nullptr);
+    llama_backend_init();
+    llama_model_params mp = llama_model_default_params();
+    mp.n_gpu_layers = 0;
+    engine.model = llama_model_load_from_file(raw, mp);
+    env->ReleaseStringUTFChars(path, raw);
+    if (!engine.model) { throw_error(env, "GGUF model could not be loaded"); return JNI_FALSE; }
+
+    llama_context_params cp = llama_context_default_params();
+    cp.n_ctx = (uint32_t) std::max(256, (int) contextSize);
+    cp.n_batch = (uint32_t) std::min(512, std::max(64, (int) contextSize));
+    cp.n_threads = std::max(1, (int) threads);
+    cp.n_threads_batch = cp.n_threads;
+    cp.no_perf = false;
+    engine.ctx = llama_new_context_with_model(engine.model, cp);
+    if (!engine.ctx) { clear_locked(); throw_error(env, "Not enough memory for model context"); return JNI_FALSE; }
+    engine.cancelled = false;
+    return JNI_TRUE;
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_gikoko_glocal_core_engine_NativeLlama_nativeUnload(JNIEnv *, jobject) {
+    std::lock_guard<std::mutex> guard(engine.mutex);
+    engine.cancelled = true;
+    clear_locked();
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_gikoko_glocal_core_engine_NativeLlama_nativeCancel(JNIEnv *, jobject) {
+    engine.cancelled = true;
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_com_gikoko_glocal_core_engine_NativeLlama_nativeGenerate(JNIEnv * env, jobject, jstring prompt, jint maxTokens, jfloat temperature, jint topK, jfloat topP, jfloat repeatPenalty) {
+    std::lock_guard<std::mutex> guard(engine.mutex);
+    if (!engine.model || !engine.ctx) { throw_error(env, "Load a GGUF model first"); return nullptr; }
+    const char * raw = env->GetStringUTFChars(prompt, nullptr);
+    std::string text(raw);
+    env->ReleaseStringUTFChars(prompt, raw);
+    const llama_vocab * vocab = llama_model_get_vocab(engine.model);
+    int count = -llama_tokenize(vocab, text.c_str(), (int) text.size(), nullptr, 0, true, true);
+    if (count <= 0) { throw_error(env, "Prompt tokenization failed"); return nullptr; }
+    std::vector<llama_token> tokens((size_t) count);
+    if (llama_tokenize(vocab, text.c_str(), (int) text.size(), tokens.data(), count, true, true) < 0) {
+        throw_error(env, "Prompt tokenization failed"); return nullptr;
+    }
+    if ((uint32_t) count + (uint32_t) maxTokens >= llama_n_ctx(engine.ctx)) {
+        throw_error(env, "Prompt and output exceed context size"); return nullptr;
+    }
+
+    llama_memory_clear(llama_get_memory(engine.ctx), false);
+    if (engine.sampler) llama_sampler_free(engine.sampler);
+    auto sp = llama_sampler_chain_default_params();
+    sp.no_perf = false;
+    engine.sampler = llama_sampler_chain_init(sp);
+    llama_sampler_chain_add(engine.sampler, llama_sampler_init_top_k(std::max(1, (int) topK)));
+    llama_sampler_chain_add(engine.sampler, llama_sampler_init_top_p(std::clamp((float) topP, 0.05f, 1.0f), 1));
+    llama_sampler_chain_add(engine.sampler, llama_sampler_init_penalties(64, std::max(0.1f, (float) repeatPenalty), 0.0f, 0.0f));
+    if (temperature <= 0.01f) llama_sampler_chain_add(engine.sampler, llama_sampler_init_greedy());
+    else {
+        llama_sampler_chain_add(engine.sampler, llama_sampler_init_temp(temperature));
+        llama_sampler_chain_add(engine.sampler, llama_sampler_init_dist(LLAMA_DEFAULT_SEED));
+    }
+
+    llama_batch batch = llama_batch_get_one(tokens.data(), count);
+    if (llama_decode(engine.ctx, batch) != 0) { throw_error(env, "Prompt evaluation failed"); return nullptr; }
+    std::string output;
+    engine.cancelled = false;
+    for (int i = 0; i < maxTokens && !engine.cancelled; ++i) {
+        llama_token token = llama_sampler_sample(engine.sampler, engine.ctx, -1);
+        if (llama_vocab_is_eog(vocab, token)) break;
+        output += piece(vocab, token);
+        llama_sampler_accept(engine.sampler, token);
+        batch = llama_batch_get_one(&token, 1);
+        if (llama_decode(engine.ctx, batch) != 0) break;
+    }
+    return env->NewStringUTF(output.c_str());
+}
